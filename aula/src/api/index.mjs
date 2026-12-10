@@ -119,7 +119,7 @@ async function yo(perfil) {
       TableName: TABLA, KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
       ExpressionAttributeValues: { ':p': `U#${u}`, ':s': 'P#' }, ExclusiveStartKey: desde,
     }));
-    for (const i of r.Items) progreso[i.sk.slice(2)] = { h: !!i.hecho, pos: i.pos || 0, visto: i.visto || 0, mejor: i.mejor, de: i.de };
+    for (const i of r.Items) progreso[i.sk.slice(2)] = { h: !!i.hecho, pos: i.pos || 0, visto: i.visto || 0, mejor: i.mejor, de: i.de, n: i.intentos || 0, ult: i.ultimo };
     desde = r.LastEvaluatedKey;
   } while (desde);
   return responder(200, { usuario: u, nombre: perfil.nombre, rol: perfil.rol, progreso, paso: perfil.paso ?? null },
@@ -149,8 +149,8 @@ async function guardarProgreso(perfil, datos) {
       await db.send(new PutCommand({ TableName: TABLA, Item: { pk, sk: `Q#${e.k}#${cuando}`, ok, de, cuando } }));
       await db.send(new UpdateCommand({
         TableName: TABLA, Key,
-        UpdateExpression: 'SET act = :a, primera = if_not_exists(primera, :a), de = :de ADD intentos :uno',
-        ExpressionAttributeValues: { ':a': cuando, ':de': de, ':uno': 1 },
+        UpdateExpression: 'SET act = :a, primera = if_not_exists(primera, :a), de = :de, ultimo = :ok ADD intentos :uno',
+        ExpressionAttributeValues: { ':a': cuando, ':de': de, ':ok': ok, ':uno': 1 },
       }));
       await db.send(new UpdateCommand({
         TableName: TABLA, Key, UpdateExpression: 'SET mejor = :ok',
@@ -193,7 +193,7 @@ async function resumen() {
     } else if (i.sk.startsWith('P#')) {
       de(u).progreso[i.sk.slice(2)] = {
         h: !!i.hecho, pos: i.pos || 0, dur: i.dur || 0, visto: i.visto || 0, act: i.act || null,
-        hechoEn: i.hechoEn || null, intentos: i.intentos || 0, mejor: i.mejor ?? null, de: i.de ?? null,
+        hechoEn: i.hechoEn || null, intentos: i.intentos || 0, mejor: i.mejor ?? null, ultimo: i.ultimo ?? null, de: i.de ?? null,
       };
     } else if (i.sk.startsWith('Q#')) {
       de(u).intentos.push({ k: i.sk.slice(2, i.sk.lastIndexOf('#')), ok: i.ok, de: i.de, cuando: i.cuando });
