@@ -1,0 +1,311 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Aula privada del Core Team de AWS SBG UNISTMO. Sitio estático privado (S3 + CloudFront) al que solo se entra
+  con una clave personal, y una API (API Gateway HTTP API + Lambda + DynamoDB) que guarda el avance de cada integrante.
+  El contenido NO vive en este repositorio: se sube aparte con enlaces firmados que da la API a quien administra.
+
+Parameters:
+  SecretoSesion:
+    Type: String
+    NoEcho: true
+    MinLength: 32
+    Description: Secreto con el que se firman las sesiones. Si se cambia, todas las sesiones abiertas se cierran.
+  SecretoOrigen:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Cabecera secreta que CloudFront manda a la API, para que nadie la llame saltándose CloudFront.
+  AdminUsuario:
+    Type: String
+    Default: jeanpaul
+    AllowedPattern: '[a-z0-9]{2,20}'
+    Description: Identificador del perfil que administra el aula.
+  AdminNombre:
+    Type: String
+    Default: Jean Paul
+  AdminClaveHash:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '[a-f0-9]{64}'
+    Description: SHA-256 (hex) de la clave de quien administra. La clave en sí nunca se guarda.
+  DomainName:
+    Type: String
+    Default: ''
+    Description: (Opcional) Subdominio propio, por ejemplo curso.ejemplo.org. Requiere CertificateArn.
+  CertificateArn:
+    Type: String
+    Default: ''
+    Description: (Opcional) Certificado de ACM en us-east-1 que cubra DomainName.
+
+Conditions:
+  HasDomain: !And
+    - !Not [!Equals [!Ref DomainName, '']]
+    - !Not [!Equals [!Ref CertificateArn, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs22.x
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+
+Resources:
+  # ---------------------------------------------------------------- contenido (privado)
+  Contenido:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      LifecycleConfiguration:
+        Rules:
+          - Id: limpiar-subidas-incompletas
+            Status: Enabled
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 2 }
+
+  ContenidoOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub '${AWS::StackName}-oac'
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  ContenidoPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Contenido
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: SoloCloudFront
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub '${Contenido.Arn}/*'
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub 'arn:aws:cloudfront::${AWS::AccountId}:distribution/${Distribucion}'
+
+  # Guardia: corre en CloudFront ANTES de servir cualquier archivo (página, datos, videos, audio).
+  # Solo deja pasar a quien trae una cookie «aula_c» vigente y firmada por la API. Lo único público es /entrar/.
+  Guardia:
+    Type: AWS::CloudFront::Function
+    Properties:
+      Name: !Sub '${AWS::StackName}-guardia'
+      AutoPublish: true
+      FunctionConfig:
+        Comment: Solo deja pasar a quien ya entro con su clave
+        Runtime: cloudfront-js-2.0
+      FunctionCode: !Sub |
+        var crypto = require('crypto');
+        var SECRETO = '${SecretoSesion}';
+        function iguales(a, b) {
+          if (a.length !== b.length) return false;
+          var d = 0;
+          for (var i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+          return d === 0;
+        }
+        function vigente(c) {
+          var p = c.split('.');
+          if (p.length !== 3) return false;
+          var exp = parseInt(p[1], 10);
+          if (!exp || exp * 1000 < Date.now()) return false;
+          var firma = crypto.createHmac('sha256', SECRETO).update('c|' + p[0] + '.' + p[1]).digest('base64url');
+          return iguales(firma, p[2]);
+        }
+        function handler(event) {
+          var request = event.request;
+          var uri = request.uri;
+          if (uri.endsWith('/')) uri += 'index.html';
+          else if (uri.split('/').pop().indexOf('.') === -1) uri += '/index.html';
+          request.uri = uri;
+          if (uri.indexOf('/entrar/') === 0 || uri === '/robots.txt' || uri === '/favicon.svg') return request;
+          var c = request.cookies && request.cookies.aula_c ? request.cookies.aula_c.value : '';
+          if (c && vigente(c)) return request;
+          if (uri.endsWith('.html')) {
+            var ir = uri.replace(/index\.html$/, '');
+            return { statusCode: 302, statusDescription: 'Found',
+              headers: { location: { value: '/entrar/?ir=' + encodeURIComponent(ir) }, 'cache-control': { value: 'no-store' } } };
+          }
+          return { statusCode: 403, statusDescription: 'Forbidden',
+            headers: { 'cache-control': { value: 'no-store' }, 'content-type': { value: 'text/plain; charset=utf-8' } },
+            body: { encoding: 'text', data: 'Entra con tu clave.' } };
+        }
+
+  Cabeceras:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub '${AWS::StackName}-cabeceras'
+        Comment: Seguridad del aula y aviso a buscadores de que no la indexen
+        SecurityHeadersConfig:
+          ContentSecurityPolicy:
+            Override: true
+            ContentSecurityPolicy: >-
+              default-src 'self';
+              script-src 'self' 'unsafe-inline';
+              style-src 'self' 'unsafe-inline' https://fonts.googleapis.com;
+              font-src 'self' https://fonts.gstatic.com;
+              img-src 'self' data: blob:;
+              media-src 'self' blob:;
+              connect-src 'self';
+              object-src 'none';
+              base-uri 'self';
+              form-action 'self';
+              frame-ancestors 'none';
+              upgrade-insecure-requests
+          ContentTypeOptions:
+            Override: true
+          FrameOptions:
+            FrameOption: DENY
+            Override: true
+          ReferrerPolicy:
+            ReferrerPolicy: no-referrer
+            Override: true
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 63072000
+            IncludeSubdomains: false
+            Override: true
+        CustomHeadersConfig:
+          Items:
+            - Header: X-Robots-Tag
+              Value: noindex, nofollow, noarchive
+              Override: true
+            - Header: Permissions-Policy
+              Value: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+              Override: true
+
+  Distribucion:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub '${AWS::StackName} - aula privada'
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        IPV6Enabled: true
+        PriceClass: PriceClass_100
+        Aliases: !If [HasDomain, [!Ref DomainName], !Ref AWS::NoValue]
+        ViewerCertificate: !If
+          - HasDomain
+          - AcmCertificateArn: !Ref CertificateArn
+            SslSupportMethod: sni-only
+            MinimumProtocolVersion: TLSv1.2_2021
+          - CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: s3-contenido
+            DomainName: !GetAtt Contenido.RegionalDomainName
+            OriginAccessControlId: !GetAtt ContenidoOAC.Id
+            S3OriginConfig:
+              OriginAccessIdentity: ''
+          - Id: api
+            DomainName: !Sub '${Api}.execute-api.${AWS::Region}.amazonaws.com'
+            CustomOriginConfig:
+              OriginProtocolPolicy: https-only
+              OriginSSLProtocols: [TLSv1.2]
+            OriginCustomHeaders:
+              - HeaderName: x-aula-origen
+                HeaderValue: !Ref SecretoOrigen
+        DefaultCacheBehavior:
+          TargetOriginId: s3-contenido
+          ViewerProtocolPolicy: redirect-to-https
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6          # Managed-CachingOptimized
+          ResponseHeadersPolicyId: !Ref Cabeceras
+          FunctionAssociations:
+            - EventType: viewer-request
+              FunctionARN: !GetAtt Guardia.FunctionMetadata.FunctionARN
+        CacheBehaviors:
+          # La API va por el mismo dominio para que las cookies de sesión sean de la propia página (sin CORS)
+          - PathPattern: /api/*
+            TargetOriginId: api
+            ViewerProtocolPolicy: https-only
+            AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+            Compress: true
+            CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad        # Managed-CachingDisabled
+            OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac # Managed-AllViewerExceptHostHeader
+            ResponseHeadersPolicyId: !Ref Cabeceras
+
+  # ---------------------------------------------------------------- perfiles y avance
+  Tabla:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - { AttributeName: pk, AttributeType: S }
+        - { AttributeName: sk, AttributeType: S }
+      KeySchema:
+        - { AttributeName: pk, KeyType: HASH }
+        - { AttributeName: sk, KeyType: RANGE }
+      TimeToLiveSpecification:
+        AttributeName: expira
+        Enabled: true
+
+  Api:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 40
+        ThrottlingRateLimit: 10
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Description: Claves, sesiones y avance del aula privada
+      CodeUri: src/api/
+      Handler: index.handler
+      Environment:
+        Variables:
+          TABLA: !Ref Tabla
+          BUCKET: !Ref Contenido
+          SECRETO: !Ref SecretoSesion
+          ORIGEN: !Ref SecretoOrigen
+          ADMIN_USUARIO: !Ref AdminUsuario
+          ADMIN_NOMBRE: !Ref AdminNombre
+          ADMIN_HASH: !Ref AdminClaveHash
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref Tabla
+        - Statement:
+            - Effect: Allow
+              Action: [s3:PutObject, s3:DeleteObject]
+              Resource: !Sub '${Contenido.Arn}/*'
+            - Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt Contenido.Arn
+      Events:
+        Todo:
+          Type: HttpApi
+          Properties: { ApiId: !Ref Api, Path: '/api/{proxy+}', Method: ANY }
+
+  ApiFunctionLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: 14
+
+Outputs:
+  Url:
+    Description: Dirección del aula
+    Value: !If [HasDomain, !Sub 'https://${DomainName}', !Sub 'https://${Distribucion.DomainName}']
+  CloudFrontDomain:
+    Description: A dónde debe apuntar el CNAME del subdominio
+    Value: !GetAtt Distribucion.DomainName
+  DistributionId:
+    Value: !Ref Distribucion
+  BucketName:
+    Value: !Ref Contenido
