@@ -42,10 +42,18 @@ jobs:
           SECRETO_SESION: ${{ secrets.AULA_SECRETO_SESION }}
           SECRETO_ORIGEN: ${{ secrets.AULA_SECRETO_ORIGEN }}
           ADMIN_HASH: ${{ secrets.AULA_ADMIN_HASH }}
+          DOMINIO: ${{ vars.AULA_DOMAIN_NAME }}
+          CERTIFICADO: ${{ vars.AULA_CERTIFICATE_ARN }}
         run: |
           if [ -z "$SECRETO_SESION" ] || [ -z "$SECRETO_ORIGEN" ] || [ -z "$ADMIN_HASH" ]; then
             echo "::error::Faltan los secretos AULA_SECRETO_SESION, AULA_SECRETO_ORIGEN o AULA_ADMIN_HASH."
             exit 1
+          fi
+          # El subdominio es opcional: SAM no acepta parámetros vacíos, así que solo se mandan si existen
+          PARAMS=("SecretoSesion=$SECRETO_SESION" "SecretoOrigen=$SECRETO_ORIGEN" "AdminClaveHash=$ADMIN_HASH"
+            "AdminUsuario=${{ vars.AULA_ADMIN_USUARIO || 'jeanpaul' }}" "AdminNombre=${{ vars.AULA_ADMIN_NOMBRE || 'Jean Paul' }}")
+          if [ -n "$DOMINIO" ] && [ -n "$CERTIFICADO" ]; then
+            PARAMS+=("DomainName=$DOMINIO" "CertificateArn=$CERTIFICADO")
           fi
           sam build
           sam deploy \
@@ -54,14 +62,7 @@ jobs:
             --capabilities CAPABILITY_IAM \
             --no-confirm-changeset \
             --no-fail-on-empty-changeset \
-            --parameter-overrides \
-              "SecretoSesion=$SECRETO_SESION" \
-              "SecretoOrigen=$SECRETO_ORIGEN" \
-              "AdminClaveHash=$ADMIN_HASH" \
-              "AdminUsuario=${{ vars.AULA_ADMIN_USUARIO || 'jeanpaul' }}" \
-              "AdminNombre=${{ vars.AULA_ADMIN_NOMBRE || 'Jean Paul' }}" \
-              "DomainName=${{ vars.AULA_DOMAIN_NAME }}" \
-              "CertificateArn=${{ vars.AULA_CERTIFICATE_ARN }}"
+            --parameter-overrides "${PARAMS[@]}"
       - name: Direcciones
         run: |
           aws cloudformation describe-stacks --stack-name "$STACK" \
