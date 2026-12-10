@@ -50,8 +50,8 @@ jobs:
             exit 1
           fi
           # El subdominio es opcional: SAM no acepta parámetros vacíos, así que solo se mandan si existen
-          PARAMS=("SecretoSesion=$SECRETO_SESION" "SecretoOrigen=$SECRETO_ORIGEN" "AdminClaveHash=$ADMIN_HASH"
-            "AdminUsuario=${{ vars.AULA_ADMIN_USUARIO || 'jeanpaul' }}" "AdminNombre=${{ vars.AULA_ADMIN_NOMBRE || 'Jean Paul' }}")
+          # (el usuario y el nombre de quien administra son los valores por defecto de la plantilla)
+          PARAMS=("SecretoSesion=$SECRETO_SESION" "SecretoOrigen=$SECRETO_ORIGEN" "AdminClaveHash=$ADMIN_HASH")
           if [ -n "$DOMINIO" ] && [ -n "$CERTIFICADO" ]; then
             PARAMS+=("DomainName=$DOMINIO" "CertificateArn=$CERTIFICADO")
           fi
